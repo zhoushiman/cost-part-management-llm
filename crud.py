@@ -37,6 +37,8 @@ def delete_currency(curr_id):
     with Session() as sess:
         curr = sess.query(Currency).filter_by(id=curr_id).first()
         if curr:
+            if sess.query(Part.id).filter_by(currency_id=curr_id).first() or sess.query(CostItem.id).filter_by(currency_id=curr_id).first():
+                return False
             sess.delete(curr)
             sess.commit()
             return True
@@ -74,6 +76,8 @@ def delete_unit(unit_id):
     with Session() as sess:
         u = sess.query(Unit).filter_by(id=unit_id).first()
         if u:
+            if sess.query(Part.id).filter_by(unit_id=unit_id).first():
+                return False
             sess.delete(u)
             sess.commit()
             return True
@@ -112,6 +116,8 @@ def delete_material_type(mt_id):
     with Session() as sess:
         mt = sess.query(MaterialType).filter_by(id=mt_id).first()
         if mt:
+            if sess.query(Part.id).filter_by(material_type_id=mt_id).first():
+                return False
             sess.delete(mt)
             sess.commit()
             return True
@@ -255,7 +261,13 @@ def delete_part(part_id):
     with Session() as sess:
         part = sess.query(Part).filter_by(id=part_id).first()
         if part:
-            # 检查是否有 BOM 引用（防止被引用时删除，可酌情增加）
+            # 保留引用完整性：被 BOM 或成本快照引用时拒绝删除，避免留下孤立记录。
+            used_by_bom = sess.query(BOM.id).filter(
+                or_(BOM.parent_part_id == part_id, BOM.child_part_id == part_id)
+            ).first()
+            has_cost = sess.query(CostItem.id).filter_by(part_id=part_id).first()
+            if used_by_bom or has_cost:
+                return False
             sess.delete(part)
             sess.commit()
             return True
@@ -339,13 +351,25 @@ def get_all_versions_for_parent(parent_part_id):
         return [v[0] for v in versions]
 
 def is_ancestor(ancestor_id, descendant_id, sess):
-    """检查 ancestor_id 是否是 descendant_id 的祖先（递归）"""
+    """沿父→子边遍历：ancestor_id 是否能到达 descendant_id。
+
+    新增 parent -> child 前调用 ``is_ancestor(child, parent)``：
+    若从 child 已经能到达 parent，再添加该边会形成环，必须拒绝。
+    """
     if ancestor_id == descendant_id:
         return True
-    boms = sess.query(BOM).filter_by(parent_part_id=descendant_id).all()
-    for bom in boms:
-        if is_ancestor(ancestor_id, bom.child_part_id, sess):
-            return True
+    seen = set()
+    stack = [ancestor_id]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        children = sess.query(BOM.child_part_id).filter_by(parent_part_id=current).all()
+        for (child_id,) in children:
+            if child_id == descendant_id:
+                return True
+            stack.append(child_id)
     return False
 
 def get_bom_tree(part_id, version=None, depth=0, max_depth=10):

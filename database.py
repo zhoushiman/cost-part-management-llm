@@ -1,6 +1,6 @@
 # database.py
 import os
-from sqlalchemy import create_engine, Column, Integer, String, Float, ForeignKey, Text, UniqueConstraint, DateTime
+from sqlalchemy import create_engine, Column, Integer, String, Float, ForeignKey, Text, UniqueConstraint, DateTime, event
 from sqlalchemy.orm import declarative_base
 from sqlalchemy.orm import relationship, sessionmaker, joinedload
 from datetime import datetime
@@ -117,5 +117,13 @@ class CostItem(Base):
 DATABASE_URL = os.getenv("COST_DATABASE_URL", "sqlite:///cost_management.db")
 _connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
 engine = create_engine(DATABASE_URL, echo=False, connect_args=_connect_args)
+
+if DATABASE_URL.startswith("sqlite"):
+    @event.listens_for(engine, "connect")
+    def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
 Base.metadata.create_all(engine)
 Session = sessionmaker(bind=engine, expire_on_commit=False)  # 防止对象脱离

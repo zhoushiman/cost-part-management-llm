@@ -2,11 +2,12 @@
 
 在原始版本基础上修正计算口径：
 1. 外购子件的运费、损耗和制造费用不被父件计算覆盖；
-2. 多层 BOM 优先复用子件已保存的成本，不把子件人工/制造费用清零；
+2. 多层 BOM 每次汇总递归刷新子件成本，同时保留子件人工/制造/其他费用；
 3. 产品成本按指定 BOM 版本展开；
-    4. 未显式传入外购件制造费用时，复用已保存值，否则按 0 处理。
+4. 未显式传入外购件制造费用时，复用已保存值，否则按 0 处理；
+5. 禁止未做汇率换算的跨币种 BOM 汇总；发现循环引用或缺失子件时拒绝计算。
 
-参考实现：公开整理阶段新增 15 项隔离用例后修复并通过；见 tests/test_cost_engine.py。
+验证见 tests/test_cost_engine.py。
 """
 
 import datetime
@@ -66,7 +67,12 @@ def _upsert_product_cost(
     manufacturing_cost=0.0,
     other_cost=0.0,
     other_remark="",
+    visiting=None,
 ):
+    path = set(visiting or ())
+    if part.id in path:
+        raise ValueError(f"BOM 存在循环引用：{part.part_code}")
+    path.add(part.id)
     boms = (
         sess.query(BOM)
         .filter_by(parent_part_id=part.id, version=version)
@@ -78,25 +84,44 @@ def _upsert_product_cost(
         for bom in boms:
             child = bom.child
             if child is None:
-                continue
+                raise ValueError(f"{part.part_code} 的 BOM 引用了不存在的子件")
+            if child.currency_id != part.currency_id:
+                raise ValueError(
+                    f"不支持跨币种 BOM 汇总：父件 {part.part_code} 与子件 "
+                    f"{child.part_code} 币种不同，请统一币种后再计算"
+                )
 
             child_cost = sess.query(CostItem).filter_by(part_id=child.id).first()
-            if child_cost is not None:
-                # 已保存的子件成本包含运费、制造费用或下层人工等，不能重算为 0。
-                unit_cost = child_cost.total_cost or 0.0
-            else:
-                has_children = (
-                    sess.query(BOM)
-                    .filter_by(parent_part_id=child.id, version=version)
-                    .first()
-                    is not None
-                )
-                if has_children:
-                    unit_cost = _upsert_product_cost(
-                        sess, child, version, 0.0, 0.0, 0.0, ""
-                    )
+            child_has_children = (
+                sess.query(BOM.id)
+                .filter_by(parent_part_id=child.id, version=version)
+                .first()
+                is not None
+            )
+            if child_has_children:
+                # 每次汇总都递归刷新下层成本；保留子件已保存的人工、制造、
+                # 其他费用与备注，避免把人工/制造成本清零或继续沿用过期成本。
+                if child_cost is not None:
+                    child_labor = child_cost.labor_cost or 0.0
+                    child_manufacturing = child_cost.manufacturing_cost or 0.0
+                    child_other = child_cost.other_cost or 0.0
+                    child_remark = child_cost.other_remark or ""
                 else:
-                    unit_cost = _upsert_part_unit_cost(sess, child, None)
+                    child_labor = child_manufacturing = child_other = 0.0
+                    child_remark = ""
+                unit_cost = _upsert_product_cost(
+                    sess,
+                    child,
+                    version,
+                    child_labor,
+                    child_manufacturing,
+                    child_other,
+                    child_remark,
+                    visiting=path,
+                )
+            else:
+                # 叶子子件按最新采购价/运费/损耗重算，并复用已保存的制造费。
+                unit_cost = _upsert_part_unit_cost(sess, child, None)
 
             quantity = bom.quantity if bom.quantity is not None else 1.0
             loss_rate = bom.loss_rate or 0.0

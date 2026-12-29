@@ -1,7 +1,7 @@
-"""成本引擎 15 项黑盒用例。
+"""成本引擎与数据完整性黑盒用例。
 
 测试只使用临时目录和全新 SQLite 数据库，不读取演示数据或 API Key。
-覆盖外购件单位成本、父子 BOM 汇总、多级递归、版本隔离、重算与批量入口。
+覆盖单位成本、父子 BOM、版本隔离、重算刷新、币种检查、循环与删除保护。
 """
 
 import atexit
@@ -21,10 +21,12 @@ atexit.register(shutil.rmtree, TMP, ignore_errors=True)
 shutil.copy(ROOT / "database.py", TMP / "database.py")
 engine_file = ROOT / "cost_calculation.py"
 shutil.copy(engine_file, TMP / "cost_calculation.py")
+shutil.copy(ROOT / "crud.py", TMP / "crud.py")
 os.chdir(TMP)
 sys.path.insert(0, str(TMP))
 
 import database  # noqa: E402
+import crud  # noqa: E402
 from cost_calculation import (  # noqa: E402
     calculate_all_parts,
     calculate_part_unit_cost,
@@ -56,12 +58,13 @@ class CostEngineTests(unittest.TestCase):
         loss=0.0,
         default_cost=0.0,
         kind="PART",
+        currency_id=None,
     ):
         with database.Session() as sess:
             part = database.Part(
                 part_code=code,
                 name=code,
-                currency_id=self.currency_id,
+                currency_id=self.currency_id if currency_id is None else currency_id,
                 unit_id=self.unit_id,
                 material_type_id=self.material_id,
                 is_self_made=0 if kind == "PART" else 1,
@@ -249,6 +252,78 @@ class CostEngineTests(unittest.TestCase):
         self.assertAlmostEqual(self.saved_cost(leaf).total_cost, 125.0, places=6)
         self.assertAlmostEqual(self.saved_cost(product).total_cost, 310.0, places=6)
         self.assertAlmostEqual(self.saved_cost(product).labor_cost, 20.0, places=6)
+
+    def test_16_same_parent_child_allowed_in_other_version_but_real_cycle_rejected(self):
+        leaf = self.part("B16", price=10)
+        product = self.part("P16", kind="PRODUCT")
+        first = crud.create_bom(product, leaf, 1, version="1.0")
+        second = crud.create_bom(product, leaf, 2, version="2.0")
+        self.assertEqual((first.version, second.version), ("1.0", "2.0"))
+        with self.assertRaisesRegex(ValueError, "循环引用"):
+            crud.create_bom(leaf, product, 1, version="1.0")
+        with self.assertRaisesRegex(ValueError, "已存在"):
+            crud.create_bom(product, leaf, 3, version="1.0")
+
+    def test_17_delete_referenced_part_is_blocked_without_orphans(self):
+        leaf = self.part("B17", price=10)
+        product = self.part("P17", kind="PRODUCT")
+        unused = self.part("U17", price=5)
+        self.bom(product, leaf, 1)
+        calculate_part_unit_cost(leaf, manufacturing_cost=2)
+        calculate_product_cost(product, labor_cost=1)
+        self.assertFalse(crud.delete_part(leaf))
+        self.assertFalse(crud.delete_part(product))
+        with database.Session() as sess:
+            self.assertIsNotNone(sess.query(database.Part).filter_by(id=leaf).first())
+            self.assertEqual(sess.query(database.BOM).count(), 1)
+            self.assertEqual(sess.query(database.CostItem).filter_by(part_id=leaf).count(), 1)
+        self.assertTrue(crud.delete_part(unused))
+
+    def test_18_sqlite_foreign_keys_enabled_and_referenced_config_cannot_delete(self):
+        leaf = self.part("B18", price=10)
+        with database.Session() as sess:
+            self.assertEqual(sess.execute(__import__("sqlalchemy").text("PRAGMA foreign_keys")).scalar(), 1)
+        self.assertFalse(crud.delete_currency(self.currency_id))
+        self.assertFalse(crud.delete_unit(self.unit_id))
+        self.assertFalse(crud.delete_material_type(self.material_id))
+        with database.Session() as sess:
+            self.assertIsNotNone(sess.query(database.Part).filter_by(id=leaf).first())
+
+    def test_19_parent_recalculation_refreshes_changed_child_price(self):
+        leaf = self.part("B19", price=100)
+        product = self.part("P19", kind="PRODUCT")
+        self.bom(product, leaf, 1)
+        calculate_part_unit_cost(leaf, manufacturing_cost=8)
+        self.assertAlmostEqual(calculate_product_cost(product, labor_cost=20), 128.0, places=6)
+        with database.Session() as sess:
+            sess.query(database.Part).filter_by(id=leaf).first().procurement_price = 200
+            sess.commit()
+        # Recalculating only the parent must refresh the leaf first and keep its saved mfg fee.
+        self.assertAlmostEqual(calculate_product_cost(product, labor_cost=20), 228.0, places=6)
+        self.assertAlmostEqual(self.saved_cost(leaf).total_cost, 208.0, places=6)
+        self.assertAlmostEqual(self.saved_cost(product).material_cost, 208.0, places=6)
+
+    def test_20_mixed_currency_rollup_rejected_without_writing_parent_snapshot(self):
+        with database.Session() as sess:
+            usd = database.Currency(code="USD", name="美元", symbol="$")
+            sess.add(usd)
+            sess.commit()
+            usd_id = usd.id
+        child = self.part("U20", price=100, currency_id=usd_id)
+        product = self.part("P20", kind="PRODUCT")
+        self.bom(product, child, 2)
+        calculate_part_unit_cost(child)
+        with self.assertRaisesRegex(ValueError, "跨币种"):
+            calculate_product_cost(product, labor_cost=10)
+        self.assertIsNone(self.saved_cost(product))
+
+    def test_21_corrupted_cycle_in_stored_bom_is_rejected(self):
+        a = self.part("A21", price=1)
+        b = self.part("B21", price=1)
+        self.bom(a, b, 1)
+        self.bom(b, a, 1)
+        with self.assertRaisesRegex(ValueError, "循环引用"):
+            calculate_product_cost(a)
 
 
 if __name__ == "__main__":
